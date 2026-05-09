@@ -32,15 +32,14 @@ export default function UploadPage() {
     const reader = new FileReader();
     reader.onload = async () => {
       try {
-        const base64String = reader.result as string;
-        // The result includes the data URL prefix e.g., "data:application/pdf;base64,..."
-        // Our API input specifies contentBase64. It usually expects the full data URI or raw base64.
-        // We'll pass the full string, assuming API handles it.
-        
+        const dataUrl = reader.result as string;
+        // Strip the data URL prefix (e.g. "data:application/pdf;base64,")
+        const base64String = dataUrl.split(",")[1];
+
         await createDocument.mutateAsync({
           data: {
-            name: file.name.replace(/\.[^/.]+$/, ""), // remove extension
-            folderId: selectedFolder,
+            name: file.name.replace(/\.[^/.]+$/, ""),
+            folderId: selectedFolder ?? undefined,
             contentBase64: base64String
           }
         });

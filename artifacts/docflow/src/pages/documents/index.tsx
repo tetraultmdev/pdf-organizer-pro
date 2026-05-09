@@ -33,7 +33,7 @@ export default function DocumentsPage() {
 
   const { data: documents, isLoading: docsLoading } = useListDocuments({
     search: debouncedSearch || undefined,
-    folderId: selectedFolder,
+    folderId: selectedFolder ?? undefined,
     starred: showStarred ? true : undefined,
   });
 
