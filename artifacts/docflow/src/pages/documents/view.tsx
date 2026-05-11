@@ -16,7 +16,8 @@ import { Document, Page, pdfjs } from "react-pdf";
 import {
   FileTextIcon, StarIcon, ArrowLeftIcon, DownloadIcon, FolderIcon,
   TagsIcon, TrashIcon, SaveIcon, PlusIcon, ChevronUpIcon, ChevronDownIcon,
-  Loader2Icon, PencilIcon, EyeIcon, CheckIcon,
+  Loader2Icon, PencilIcon, EyeIcon, CheckIcon, MousePointerIcon, TypeIcon,
+  BoldIcon, ItalicIcon,
 } from "lucide-react";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import { Button } from "@/components/ui/button";
@@ -57,6 +58,10 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+function bytesToBlobPart(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
 function hexToRgb(hex: string) {
   const h = hex.replace("#", "");
   return {
@@ -68,17 +73,138 @@ function hexToRgb(hex: string) {
 
 // ─── Floating inline editor ─────────────────────────────────────────────────
 
+function detectFontStyle(element: HTMLElement): TextFontStyle {
+  const style = window.getComputedStyle(element);
+  const weight = Number.parseInt(style.fontWeight, 10);
+  const fontHints = `${style.fontFamily} ${element.style.fontFamily} ${element.style.fontWeight} ${element.style.fontStyle}`.toLowerCase();
+  const isBold =
+    style.fontWeight === "bold" ||
+    (!Number.isNaN(weight) && weight >= 600) ||
+    /\b(bold|black|heavy|semibold|semi-bold|demibold|demi-bold|medium)\b/.test(fontHints);
+  const isItalic =
+    style.fontStyle === "italic" ||
+    style.fontStyle === "oblique" ||
+    /\b(italic|oblique)\b/.test(fontHints);
+
+  if (isBold && isItalic) return "boldItalic";
+  if (isBold) return "bold";
+  if (isItalic) return "italic";
+  return "regular";
+}
+
+function standardFontForStyle(fontStyle: TextFontStyle) {
+  switch (fontStyle) {
+    case "bold":
+      return StandardFonts.HelveticaBold;
+    case "italic":
+      return StandardFonts.HelveticaOblique;
+    case "boldItalic":
+      return StandardFonts.HelveticaBoldOblique;
+    default:
+      return StandardFonts.Helvetica;
+  }
+}
+
+function textFontStyleFromFlags(isBold: boolean, isItalic: boolean): TextFontStyle {
+  if (isBold && isItalic) return "boldItalic";
+  if (isBold) return "bold";
+  if (isItalic) return "italic";
+  return "regular";
+}
+
+type EditTool = "select" | "addText";
+type FloatingEditorKind = "add" | "replace" | "overlay";
+type TextFontStyle = "regular" | "bold" | "italic" | "boldItalic";
+type EmbeddedPdfFont = Awaited<ReturnType<PDFDocument["embedFont"]>>;
+
+const DEFAULT_TEXT_BOX_WIDTH_PX = 360;
+const MIN_TEXT_BOX_WIDTH_PX = 180;
+
+interface FloatingEditorState {
+  id?: string;
+  kind: FloatingEditorKind;
+  screenX: number;
+  screenY: number;
+  pdfX: number;
+  pdfY: number;
+  initialText: string;
+  widthPx?: number;
+  pdfWidth?: number;
+  pdfHeight?: number;
+  fontSize: number;
+  color: string;
+  fontStyle: TextFontStyle;
+}
+
+interface TextOverlay {
+  id: string;
+  pageNumber: number;
+  pdfX: number;
+  pdfY: number;
+  pdfWidth?: number;
+  pdfHeight?: number;
+  text: string;
+  fontSize: number;
+  color: string;
+  fontStyle: TextFontStyle;
+  coverOriginal: boolean;
+}
+
+function wrapTextForPdf(text: string, font: EmbeddedPdfFont, size: number, maxWidth?: number) {
+  if (!maxWidth) return text.split("\n");
+
+  return text.split("\n").flatMap((paragraph) => {
+    if (!paragraph) return [""];
+
+    const lines: string[] = [];
+    let line = "";
+
+    paragraph.split(/\s+/).forEach((word) => {
+      const candidate = line ? `${line} ${word}` : word;
+      if (font.widthOfTextAtSize(candidate, size) <= maxWidth) {
+        line = candidate;
+        return;
+      }
+
+      if (line) lines.push(line);
+
+      if (font.widthOfTextAtSize(word, size) <= maxWidth) {
+        line = word;
+        return;
+      }
+
+      let fragment = "";
+      for (const char of word) {
+        const next = `${fragment}${char}`;
+        if (font.widthOfTextAtSize(next, size) <= maxWidth || !fragment) {
+          fragment = next;
+        } else {
+          lines.push(fragment);
+          fragment = char;
+        }
+      }
+      line = fragment;
+    });
+
+    if (line) lines.push(line);
+    return lines.length ? lines : [""];
+  });
+}
+
 interface FloatingEditorProps {
   x: number;
   y: number;
   fontSize: number; // in screen pixels
   color: string;
+  fontStyle?: TextFontStyle;
+  initialValue?: string;
+  width?: number;
   onCommit: (text: string) => void;
   onCancel: () => void;
 }
 
-function FloatingEditor({ x, y, fontSize, color, onCommit, onCancel }: FloatingEditorProps) {
-  const [value, setValue] = useState("");
+function FloatingEditor({ x, y, fontSize, color, fontStyle = "regular", initialValue = "", width, onCommit, onCancel }: FloatingEditorProps) {
+  const [value, setValue] = useState(initialValue);
   const ref = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => { ref.current?.focus(); }, []);
@@ -111,8 +237,11 @@ function FloatingEditor({ x, y, fontSize, color, onCommit, onCancel }: FloatingE
         style={{
           fontSize: `${fontSize}px`,
           color,
+          fontWeight: fontStyle === "bold" || fontStyle === "boldItalic" ? 700 : 400,
+          fontStyle: fontStyle === "italic" || fontStyle === "boldItalic" ? "italic" : "normal",
           lineHeight: 1.25,
           fontFamily: "Helvetica, Arial, sans-serif",
+          width,
         }}
         data-testid="floating-editor"
       />
@@ -169,11 +298,12 @@ export default function DocumentViewPage() {
 
   // ── Inline edit mode
   const [isEditMode, setIsEditMode] = useState(false);
+  const [editTool, setEditTool] = useState<EditTool>("select");
   const [editorFontSize, setEditorFontSize] = useState(14); // points / screen px (same ratio at scale=1)
   const [editorColor, setEditorColor] = useState("#1a1a1a");
-  const [floatingEditor, setFloatingEditor] = useState<{
-    screenX: number; screenY: number; pdfX: number; pdfY: number;
-  } | null>(null);
+  const [editorFontStyle, setEditorFontStyle] = useState<TextFontStyle>("regular");
+  const [textOverlays, setTextOverlays] = useState<TextOverlay[]>([]);
+  const [floatingEditor, setFloatingEditor] = useState<FloatingEditorState | null>(null);
 
   // ── The div that directly wraps <Document><Page/></Document>
   const pdfWrapperRef = useRef<HTMLDivElement>(null);
@@ -199,7 +329,7 @@ export default function DocumentViewPage() {
   }, []);
 
   const rebuildBlobUrl = useCallback((bytes: Uint8Array) => {
-    const blob = new Blob([bytes], { type: "application/pdf" });
+    const blob = new Blob([bytesToBlobPart(bytes)], { type: "application/pdf" });
     const url = URL.createObjectURL(blob);
     setPdfUrl((prev) => { if (prev) URL.revokeObjectURL(prev); return url; });
   }, []);
@@ -208,6 +338,9 @@ export default function DocumentViewPage() {
     if (!content?.contentBase64) return;
     const bytes = base64ToBytes(content.contentBase64);
     currentBytesRef.current = bytes;
+    setTextOverlays([]);
+    setFloatingEditor(null);
+    setHasEdits(false);
     rebuildBlobUrl(bytes);
     PDFDocument.load(bytes).then((pdfDoc) => {
       pdfPageDimsRef.current = pdfDoc.getPages().map((p) => {
@@ -247,8 +380,59 @@ export default function DocumentViewPage() {
 
   // ─── Inline click handler ─────────────────────────────────────────────────
 
-  const handleOverlayClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    if (floatingEditor) return; // already editing
+  async function flattenTextOverlays(pdfDoc: PDFDocument, overlaysToFlatten: TextOverlay[]) {
+    if (!overlaysToFlatten.length) return;
+    const fonts = new Map<TextFontStyle, EmbeddedPdfFont>();
+
+    async function getFont(fontStyle: TextFontStyle) {
+      const existing = fonts.get(fontStyle);
+      if (existing) return existing;
+      const font = await pdfDoc.embedFont(standardFontForStyle(fontStyle));
+      fonts.set(fontStyle, font);
+      return font;
+    }
+
+    for (const overlay of overlaysToFlatten) {
+      const page = pdfDoc.getPage(overlay.pageNumber - 1);
+      const font = await getFont(overlay.fontStyle);
+      const { r, g, b } = hexToRgb(overlay.color);
+      const size = Math.max(6, Math.min(96, overlay.fontSize));
+
+      if (overlay.coverOriginal && overlay.pdfWidth && overlay.pdfHeight) {
+        page.drawRectangle({
+          x: overlay.pdfX - 1,
+          y: overlay.pdfY - overlay.pdfHeight * 0.35,
+          width: overlay.pdfWidth + 2,
+          height: overlay.pdfHeight * 1.2,
+          color: rgb(1, 1, 1),
+        });
+      }
+
+      wrapTextForPdf(overlay.text, font, size, overlay.pdfWidth).forEach((line, i) => {
+        if (!line) return;
+        page.drawText(line, {
+          x: overlay.pdfX,
+          y: overlay.pdfY - i * size * 1.35,
+          size,
+          font,
+          color: rgb(r, g, b),
+        });
+      });
+    }
+  }
+
+  async function flattenPendingTextEdits() {
+    if (!textOverlays.length) return false;
+    const pdfDoc = await getCurrentPdfDoc();
+    await flattenTextOverlays(pdfDoc, textOverlays);
+    await applyAndPreview(pdfDoc);
+    setTextOverlays([]);
+    setFloatingEditor(null);
+    return true;
+  }
+
+  const handleAddTextClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    if (floatingEditor) return;
     const wrapper = pdfWrapperRef.current;
     if (!wrapper) return;
     const rect = wrapper.getBoundingClientRect();
@@ -258,46 +442,140 @@ export default function DocumentViewPage() {
     const dim = pdfPageDimsRef.current[pageNumber - 1] ?? { w: 612, h: 792 };
     const scale = pageRenderWidth / dim.w;
     const pdfX = screenX / scale;
-    const pdfY = dim.h - screenY / scale; // PDF Y is bottom-up
+    const pdfY = dim.h - screenY / scale;
+    const widthPx = Math.min(DEFAULT_TEXT_BOX_WIDTH_PX, Math.max(MIN_TEXT_BOX_WIDTH_PX, pageRenderWidth - screenX - 24));
 
-    setFloatingEditor({ screenX, screenY, pdfX, pdfY });
-  }, [floatingEditor, pageNumber, pageRenderWidth]);
+    setFloatingEditor({
+      kind: "add",
+      screenX,
+      screenY,
+      pdfX,
+      pdfY,
+      initialText: "",
+      widthPx,
+      pdfWidth: widthPx / scale,
+      fontSize: editorFontSize,
+      color: editorColor,
+      fontStyle: editorFontStyle,
+    });
+  }, [editorColor, editorFontSize, editorFontStyle, floatingEditor, pageNumber, pageRenderWidth]);
+
+  const handleTextLayerClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isEditMode || editTool !== "select" || floatingEditor) return;
+    const target = e.target as HTMLElement;
+    if (target.closest("[data-text-overlay]")) return;
+    const span = target.closest(".react-pdf__Page__textContent span") as HTMLElement | null;
+    const text = span?.textContent?.trim();
+    const wrapper = pdfWrapperRef.current;
+    if (!span || !text || !wrapper) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    const wrapperRect = wrapper.getBoundingClientRect();
+    const spanRect = span.getBoundingClientRect();
+    const screenX = spanRect.left - wrapperRect.left;
+    const screenY = spanRect.top - wrapperRect.top;
+    const dim = pdfPageDimsRef.current[pageNumber - 1] ?? { w: 612, h: 792 };
+    const scale = pageRenderWidth / dim.w;
+    const pdfX = screenX / scale;
+    const pdfHeight = spanRect.height / scale;
+    const pdfY = dim.h - (screenY + spanRect.height * 0.78) / scale;
+    const detectedFontStyle = detectFontStyle(span);
+    const fontStyle = detectedFontStyle === "regular" ? editorFontStyle : detectedFontStyle;
+    const widthPx = Math.min(
+      DEFAULT_TEXT_BOX_WIDTH_PX,
+      Math.max(MIN_TEXT_BOX_WIDTH_PX, pageRenderWidth - screenX - 24, spanRect.width + 24),
+    );
+
+    setFloatingEditor({
+      kind: "replace",
+      screenX,
+      screenY,
+      pdfX,
+      pdfY,
+      initialText: text,
+      widthPx,
+      pdfWidth: widthPx / scale,
+      pdfHeight,
+      fontSize: Math.max(8, Math.round(pdfHeight * 0.9)),
+      color: editorColor,
+      fontStyle,
+    });
+  }, [editTool, editorColor, editorFontStyle, floatingEditor, isEditMode, pageNumber, pageRenderWidth]);
+
+  const handleEditOverlay = useCallback((overlay: TextOverlay) => {
+    const dim = pdfPageDimsRef.current[overlay.pageNumber - 1] ?? { w: 612, h: 792 };
+    const scale = pageRenderWidth / dim.w;
+    const fontSizePx = overlay.fontSize * scale;
+
+    setPageNumber(overlay.pageNumber);
+    setFloatingEditor({
+      id: overlay.id,
+      kind: "overlay",
+      screenX: overlay.pdfX * scale,
+      screenY: (dim.h - overlay.pdfY) * scale - fontSizePx,
+      pdfX: overlay.pdfX,
+      pdfY: overlay.pdfY,
+      initialText: overlay.text,
+      widthPx: overlay.pdfWidth ? Math.max(MIN_TEXT_BOX_WIDTH_PX, overlay.pdfWidth * scale + 24) : DEFAULT_TEXT_BOX_WIDTH_PX,
+      pdfWidth: overlay.pdfWidth,
+      pdfHeight: overlay.pdfHeight,
+      fontSize: overlay.fontSize,
+      color: overlay.color,
+      fontStyle: overlay.fontStyle,
+    });
+  }, [pageRenderWidth]);
 
   const handleCommitText = useCallback(async (text: string) => {
+    const editor = floatingEditor;
     setFloatingEditor(null);
-    if (!text.trim()) return;
+    if (!editor) return;
+    if (!text.trim()) {
+      if (editor.kind === "overlay" && editor.id) {
+        setTextOverlays((items) => items.filter((item) => item.id !== editor.id));
+        setHasEdits(true);
+        toast.success("Text edit removed");
+      }
+      return;
+    }
 
     try {
-      const pdfDoc = await getCurrentPdfDoc();
-      const page = pdfDoc.getPage(pageNumber - 1);
-      const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
-      const { r, g, b } = hexToRgb(editorColor);
-      const size = Math.max(6, Math.min(96, editorFontSize));
+      if (editor.kind === "overlay" && editor.id) {
+        setTextOverlays((items) => items.map((item) => (
+          item.id === editor.id ? { ...item, text, fontSize: editor.fontSize, color: editor.color, fontStyle: editor.fontStyle } : item
+        )));
+        setHasEdits(true);
+        toast.success("Text updated");
+        return;
+      }
 
-      const lines = text.split("\n");
-      lines.forEach((line, i) => {
-        if (!line) return;
-        page.drawText(line, {
-          x: floatingEditor!.pdfX,
-          y: floatingEditor!.pdfY - i * size * 1.35,
-          size,
-          font,
-          color: rgb(r, g, b),
-        });
-      });
-
-      await applyAndPreview(pdfDoc);
-      toast.success("Text added");
+      const remainingPageWidth = (pdfPageDimsRef.current[pageNumber - 1]?.w ?? 612) - editor.pdfX - 12;
+      setTextOverlays((items) => [...items, {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        pageNumber,
+        pdfX: editor.pdfX,
+        pdfY: editor.pdfY,
+        pdfWidth: Math.max(72, Math.min(editor.pdfWidth ?? remainingPageWidth, remainingPageWidth)),
+        pdfHeight: editor.pdfHeight,
+        text,
+        fontSize: editor.fontSize,
+        color: editor.color,
+        fontStyle: editor.fontStyle,
+        coverOriginal: editor.kind === "replace",
+      }]);
+      setHasEdits(true);
+      toast.success(editor.kind === "replace" ? "Text replacement staged" : "Text added");
     } catch {
-      toast.error("Failed to add text");
+      toast.error("Failed to stage text edit");
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [floatingEditor, pageNumber, editorFontSize, editorColor]);
+  }, [floatingEditor, pageNumber]);
 
   // ─── Page management ──────────────────────────────────────────────────────
 
   async function handleAddPage() {
     try {
+      await flattenPendingTextEdits();
       const pdfDoc = await getCurrentPdfDoc();
       const ref = pdfDoc.getPageCount() > 0 ? pdfDoc.getPage(pageNumber - 1) : null;
       const w = ref?.getWidth() ?? 612;
@@ -311,6 +589,7 @@ export default function DocumentViewPage() {
 
   async function handleDeletePage() {
     try {
+      await flattenPendingTextEdits();
       const pdfDoc = await getCurrentPdfDoc();
       if (pdfDoc.getPageCount() <= 1) { toast.error("Cannot delete the only page"); return; }
       pdfDoc.removePage(pageNumber - 1);
@@ -323,6 +602,7 @@ export default function DocumentViewPage() {
 
   async function handleMovePage(dir: "up" | "down") {
     try {
+      await flattenPendingTextEdits();
       const pdfDoc = await getCurrentPdfDoc();
       const count = pdfDoc.getPageCount();
       const idx = pageNumber - 1;
@@ -346,6 +626,20 @@ export default function DocumentViewPage() {
     if (!currentBytesRef.current) return;
     setIsSavingContent(true);
     try {
+      if (textOverlays.length) {
+        const pdfDoc = await getCurrentPdfDoc();
+        await flattenTextOverlays(pdfDoc, textOverlays);
+        const bytes = await pdfDoc.save();
+        currentBytesRef.current = bytes;
+        pdfPageDimsRef.current = pdfDoc.getPages().map((p) => {
+          const s = p.getSize();
+          return { w: s.width, h: s.height };
+        });
+        rebuildBlobUrl(bytes);
+        setTextOverlays([]);
+        setFloatingEditor(null);
+        setNumPages(pdfDoc.getPageCount());
+      }
       const base64 = bytesToBase64(currentBytesRef.current);
       await updateContent.mutateAsync({ id: docId, data: { contentBase64: base64 } });
       queryClient.invalidateQueries({ queryKey: getGetDocumentQueryKey(docId) });
@@ -400,15 +694,34 @@ export default function DocumentViewPage() {
     }
   }
 
-  function handleDownload() {
-    if (pdfUrl && document) {
-      const a = window.document.createElement("a");
-      a.href = pdfUrl;
-      a.download = document.name.endsWith(".pdf") ? document.name : `${document.name}.pdf`;
-      window.document.body.appendChild(a);
-      a.click();
-      window.document.body.removeChild(a);
+  function toggleEditorFontStyle(part: "bold" | "italic") {
+    const isBold = editorFontStyle === "bold" || editorFontStyle === "boldItalic";
+    const isItalic = editorFontStyle === "italic" || editorFontStyle === "boldItalic";
+    setEditorFontStyle(textFontStyleFromFlags(
+      part === "bold" ? !isBold : isBold,
+      part === "italic" ? !isItalic : isItalic,
+    ));
+  }
+
+  async function handleDownload() {
+    if (!pdfUrl || !document) return;
+
+    let downloadUrl = pdfUrl;
+    if (textOverlays.length && currentBytesRef.current) {
+      const pdfDoc = await getCurrentPdfDoc();
+      await flattenTextOverlays(pdfDoc, textOverlays);
+      const bytes = await pdfDoc.save();
+      downloadUrl = URL.createObjectURL(new Blob([bytesToBlobPart(bytes)], { type: "application/pdf" }));
     }
+
+    const a = window.document.createElement("a");
+    a.href = downloadUrl;
+    a.download = document.name.endsWith(".pdf") ? document.name : `${document.name}.pdf`;
+    window.document.body.appendChild(a);
+    a.click();
+    window.document.body.removeChild(a);
+
+    if (downloadUrl !== pdfUrl) URL.revokeObjectURL(downloadUrl);
   }
 
   // ─── Derived ──────────────────────────────────────────────────────────────
@@ -417,7 +730,6 @@ export default function DocumentViewPage() {
   const currentPageDim = pdfPageDimsRef.current[pageNumber - 1] ?? { w: 612, h: 792 };
   const scale = pageRenderWidth / currentPageDim.w;
   const pageRenderHeight = currentPageDim.h * scale;
-  const floatingFontSizePx = editorFontSize * scale;
 
   // ─── Render ───────────────────────────────────────────────────────────────
 
@@ -455,7 +767,7 @@ export default function DocumentViewPage() {
         <Button
           variant={isEditMode ? "default" : "outline"}
           size="sm"
-          onClick={() => { setIsEditMode(!isEditMode); setFloatingEditor(null); }}
+          onClick={() => { setIsEditMode(!isEditMode); setFloatingEditor(null); setEditTool("select"); }}
           className="shrink-0 gap-1.5"
           data-testid="button-toggle-edit"
         >
@@ -476,9 +788,29 @@ export default function DocumentViewPage() {
       {/* ── Edit mode toolbar ── */}
       {isEditMode && (
         <div className="border-b border-border bg-primary/5 px-4 py-2 flex items-center gap-4 shrink-0 flex-wrap">
+          <div className="flex items-center gap-1 bg-background border rounded-md p-0.5">
+            <Button
+              variant={editTool === "select" ? "default" : "ghost"}
+              size="sm"
+              className="h-7 text-xs gap-1"
+              onClick={() => { setEditTool("select"); setFloatingEditor(null); }}
+              data-testid="tool-select-text"
+            >
+              <MousePointerIcon className="w-3 h-3" /> Edit Text
+            </Button>
+            <Button
+              variant={editTool === "addText" ? "default" : "ghost"}
+              size="sm"
+              className="h-7 text-xs gap-1"
+              onClick={() => { setEditTool("addText"); setFloatingEditor(null); }}
+              data-testid="tool-add-text"
+            >
+              <TypeIcon className="w-3 h-3" /> Add Text
+            </Button>
+          </div>
           <span className="text-xs font-medium text-primary flex items-center gap-1.5">
             <PencilIcon className="w-3 h-3" />
-            Click anywhere on the PDF to add text
+            {editTool === "select" ? "Click existing text or a staged edit to change it" : "Click anywhere on the PDF to add text"}
           </span>
           <div className="flex items-center gap-2 ml-auto">
             <Label className="text-xs text-muted-foreground whitespace-nowrap">Font size</Label>
@@ -497,6 +829,26 @@ export default function DocumentViewPage() {
               className="h-7 w-9 rounded border border-input cursor-pointer"
               data-testid="input-color"
             />
+            <Button
+              variant={editorFontStyle === "bold" || editorFontStyle === "boldItalic" ? "default" : "outline"}
+              size="sm"
+              className="h-7 w-8 p-0"
+              onClick={() => toggleEditorFontStyle("bold")}
+              title="Bold"
+              data-testid="button-bold"
+            >
+              <BoldIcon className="w-3.5 h-3.5" />
+            </Button>
+            <Button
+              variant={editorFontStyle === "italic" || editorFontStyle === "boldItalic" ? "default" : "outline"}
+              size="sm"
+              className="h-7 w-8 p-0"
+              onClick={() => toggleEditorFontStyle("italic")}
+              title="Italic"
+              data-testid="button-italic"
+            >
+              <ItalicIcon className="w-3.5 h-3.5" />
+            </Button>
             <Separator orientation="vertical" className="h-5" />
             <Button variant="outline" size="sm" className="h-7 text-xs gap-1" onClick={handleAddPage} data-testid="button-add-page">
               <PlusIcon className="w-3 h-3" /> Page
@@ -542,6 +894,7 @@ export default function DocumentViewPage() {
                 ref={pdfWrapperRef}
                 className="relative shadow-xl shadow-black/10"
                 style={{ width: pageRenderWidth, height: pageRenderHeight || undefined }}
+                onClickCapture={handleTextLayerClick}
                 data-testid="pdf-wrapper"
               >
                 <Document
@@ -553,17 +906,57 @@ export default function DocumentViewPage() {
                   <Page
                     pageNumber={pageNumber}
                     width={pageRenderWidth}
-                    renderTextLayer={!isEditMode}
+                    renderTextLayer={!isEditMode || editTool === "select"}
                     renderAnnotationLayer={!isEditMode}
                   />
                 </Document>
 
-                {/* Click-to-edit overlay */}
-                {isEditMode && (
+                {textOverlays
+                  .filter((overlay) => overlay.pageNumber === pageNumber)
+                  .map((overlay) => {
+                    const overlayFontSizePx = overlay.fontSize * scale;
+                    const left = overlay.pdfX * scale;
+                    const top = (currentPageDim.h - overlay.pdfY) * scale - overlayFontSizePx;
+                    const width = overlay.pdfWidth ? overlay.pdfWidth * scale : DEFAULT_TEXT_BOX_WIDTH_PX;
+                    const height = overlay.pdfHeight ? overlay.pdfHeight * scale : overlayFontSizePx * 1.25;
+
+                    return (
+                      <button
+                        key={overlay.id}
+                        type="button"
+                        data-text-overlay="true"
+                        className="absolute z-10 text-left whitespace-pre-wrap px-0.5 outline-none ring-1 ring-primary/30 hover:ring-primary focus:ring-primary bg-white/95"
+                        style={{
+                          left,
+                          top,
+                          width,
+                          maxWidth: Math.max(120, pageRenderWidth - left),
+                          minHeight: height,
+                          fontSize: `${overlayFontSizePx}px`,
+                          fontWeight: overlay.fontStyle === "bold" || overlay.fontStyle === "boldItalic" ? 700 : 400,
+                          fontStyle: overlay.fontStyle === "italic" || overlay.fontStyle === "boldItalic" ? "italic" : "normal",
+                          lineHeight: 1.25,
+                          color: overlay.color,
+                          fontFamily: "Helvetica, Arial, sans-serif",
+                          cursor: isEditMode ? "text" : "default",
+                        }}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (isEditMode) handleEditOverlay(overlay);
+                        }}
+                      >
+                        {overlay.text}
+                      </button>
+                    );
+                  })}
+
+                {/* Click-to-add overlay */}
+                {isEditMode && editTool === "addText" && (
                   <div
                     className="absolute inset-0 z-10"
                     style={{ cursor: floatingEditor ? "default" : "text" }}
-                    onClick={handleOverlayClick}
+                    onClick={handleAddTextClick}
                     data-testid="edit-overlay"
                   />
                 )}
@@ -573,8 +966,11 @@ export default function DocumentViewPage() {
                   <FloatingEditor
                     x={floatingEditor.screenX}
                     y={floatingEditor.screenY}
-                    fontSize={Math.max(10, floatingFontSizePx)}
-                    color={editorColor}
+                    fontSize={Math.max(10, floatingEditor.fontSize * scale)}
+                    color={floatingEditor.color}
+                    fontStyle={floatingEditor.fontStyle}
+                    initialValue={floatingEditor.initialText}
+                    width={floatingEditor.widthPx}
                     onCommit={handleCommitText}
                     onCancel={() => setFloatingEditor(null)}
                   />
